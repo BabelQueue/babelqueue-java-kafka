@@ -70,7 +70,7 @@ class KafkaConsumerTest {
     }
 
     private static MockProducer<byte[], byte[]> producer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     private static RetryTopics topology() {
@@ -595,7 +595,7 @@ class KafkaConsumerTest {
         when(consumer.poll(any())).thenReturn(new ConsumerRecords<>(Map.of(TP, List.of(gated, later))));
         // autoComplete=false: the send future stays pending until errorNext() fails it.
         MockProducer<byte[], byte[]> producer =
-            new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+            new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         Thread failer = new Thread(() -> {
             while (producer.history().isEmpty()) {
                 Thread.onSpinWait();
@@ -626,7 +626,7 @@ class KafkaConsumerTest {
     void schemaVersionGateDlqSyncFailureDoesNotCommitAndRewinds() {
         byte[] body = "not-json".getBytes(StandardCharsets.UTF_8);
         Consumer<byte[], byte[]> consumer = consumerWith(versionedRecord(body, "2", 8));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer()) {
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer()) {
             @Override
             public synchronized java.util.concurrent.Future<org.apache.kafka.clients.producer.RecordMetadata> send(
                 ProducerRecord<byte[], byte[]> record) {
@@ -658,7 +658,7 @@ class KafkaConsumerTest {
         Consumer<byte[], byte[]> consumer = mock(Consumer.class);
         when(consumer.poll(any())).thenReturn(new ConsumerRecords<>(Map.of(TP, List.of(gated))));
         boolean[] dlqDown = {true};
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer()) {
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer()) {
             @Override
             public synchronized java.util.concurrent.Future<org.apache.kafka.clients.producer.RecordMetadata> send(
                 ProducerRecord<byte[], byte[]> record) {
@@ -689,7 +689,7 @@ class KafkaConsumerTest {
     void schemaVersionGateThrowingOnErrorStillRewindsWhenDlqFails() {
         byte[] body = "not-json".getBytes(StandardCharsets.UTF_8);
         Consumer<byte[], byte[]> consumer = consumerWith(versionedRecord(body, "2", 8));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer()) {
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer()) {
             @Override
             public synchronized java.util.concurrent.Future<org.apache.kafka.clients.producer.RecordMetadata> send(
                 ProducerRecord<byte[], byte[]> record) {
@@ -731,7 +731,7 @@ class KafkaConsumerTest {
 
     /** A producer whose every send fails asynchronously (the returned future completes exceptionally). */
     private static MockProducer<byte[], byte[]> failingProducer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer()) {
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer()) {
             @Override
             public synchronized java.util.concurrent.Future<org.apache.kafka.clients.producer.RecordMetadata> send(
                 ProducerRecord<byte[], byte[]> record) {
@@ -773,7 +773,7 @@ class KafkaConsumerTest {
         List<Throwable> errors = new ArrayList<>();
         // send() itself throws (buffer full / max.block.ms exceeded) instead of returning a failed future.
         MockProducer<byte[], byte[]> throwingProducer =
-            new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer()) {
+            new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer()) {
                 @Override
                 public synchronized java.util.concurrent.Future<org.apache.kafka.clients.producer.RecordMetadata> send(
                     ProducerRecord<byte[], byte[]> record) {

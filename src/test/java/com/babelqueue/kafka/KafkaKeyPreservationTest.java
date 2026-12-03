@@ -54,7 +54,7 @@ class KafkaKeyPreservationTest {
     }
 
     private static MockProducer<byte[], byte[]> producer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     private static RetryTopics topology() {

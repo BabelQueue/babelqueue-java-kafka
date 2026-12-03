@@ -100,7 +100,7 @@ class KafkaPoisonConformanceTest {
             String body = c.getString("body");
             boolean ok = "ok".equals(c.getString("expect"));
             MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
             int[] handled = {0};
             // The delete strategy: a decodable record with no handler is dropped, so only poison writes anything.
             KafkaConsumer.builder(consumerWith(body))
@@ -139,7 +139,7 @@ class KafkaPoisonConformanceTest {
     void anOkBodyIsRoutedToItsHandler() {
         int[] handled = {0};
         MockProducer<byte[], byte[]> producer =
-            new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+            new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaConsumer.builder(consumerWith("{\"job\":5,\"urn\":\"urn:x\"}"))
             .producer(producer)
             .retryTopics(RetryTopics.forTopic("orders").tier(Duration.ofSeconds(5)).build())

@@ -48,7 +48,7 @@ class KafkaRetryReinjectorTest {
     }
 
     private static MockProducer<byte[], byte[]> producer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     private static ConsumerRecord<byte[], byte[]> retryRecord(long offset, long timestamp, byte[] key, byte[] value,
@@ -198,7 +198,7 @@ class KafkaRetryReinjectorTest {
     void failedWriteDoesNotCommitAndRewindsThePartition() {
         ConsumerRecord<byte[], byte[]> rec = retryRecord(5, 0L, null, "{}".getBytes(StandardCharsets.UTF_8));
         Consumer<byte[], byte[]> consumer = consumerReturning(rec);
-        MockProducer<byte[], byte[]> failing = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> failing = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRetryReinjector reinjector = reinjector(consumer, failing, new AtomicLong(60_000L));
         // The send is not completed; fail it from another thread-free hook: errorNext after send is awaited by get().
         Thread failer = new Thread(() -> {

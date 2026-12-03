@@ -25,7 +25,7 @@ class KafkaPublisherTest {
     private static final String URN = "urn:babel:orders:created";
 
     private static MockProducer<byte[], byte[]> producer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     @Test
