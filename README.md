@@ -34,7 +34,10 @@ counter — this transport absorbs all four in the binding layer (the envelope s
 </dependency>
 ```
 
-It pulls `babelqueue-core` and `org.apache.kafka:kafka-clients` transitively.
+It pulls `babelqueue-core` and `org.apache.kafka:kafka-clients` (4.x) transitively.
+
+**Broker compatibility.** The `kafka-clients` 4.x line requires a **Kafka broker 2.1 or newer** (it drops the
+protocol versions of older brokers). The live integration tests run against Apache Kafka 4.4 (KRaft).
 
 ## Produce
 

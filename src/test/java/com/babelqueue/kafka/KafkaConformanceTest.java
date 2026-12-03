@@ -124,7 +124,7 @@ class KafkaConformanceTest {
             when(consumer.poll(any())).thenReturn(
                 new ConsumerRecords<>(Map.of(new TopicPartition("orders", 0), List.of(record))));
             MockProducer<byte[], byte[]> producer =
-                new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+                new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
 
             int[] handled = {0};
             KafkaConsumer.builder(consumer)

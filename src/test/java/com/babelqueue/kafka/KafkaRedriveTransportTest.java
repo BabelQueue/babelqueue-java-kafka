@@ -62,7 +62,7 @@ class KafkaRedriveTransportTest {
     }
 
     private static MockProducer<byte[], byte[]> producer() {
-        return new MockProducer<>(true, new ByteArraySerializer(), new ByteArraySerializer());
+        return new MockProducer<>(true, null, new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     @Test
@@ -161,7 +161,7 @@ class KafkaRedriveTransportTest {
     void failedRestoreOfInvalidUtf8RecordDoesNotCommit() throws Exception {
         byte[] poison = {(byte) 0xFF, (byte) 0xFE, 0x01};
         Consumer<byte[], byte[]> consumer = consumerWith(dlqRecord(KEYED, poison));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         Thread failer = new Thread(() -> {
@@ -183,7 +183,7 @@ class KafkaRedriveTransportTest {
     @Test
     void failedRestoreRewindsTheConsumerToTheRecordAndNeverCommits() throws Exception {
         Consumer<byte[], byte[]> consumer = consumerWith(dlqRecord(KEYED, dlqValue()));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         // A dry run restores the record to the DLQ; the broker refuses that write.
@@ -203,7 +203,7 @@ class KafkaRedriveTransportTest {
     @Test
     void failedRedriveWriteAndFailedRestoreRewindAndReportBothErrors() throws Exception {
         Consumer<byte[], byte[]> consumer = consumerWith(dlqRecord(KEYED, dlqValue()));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         Thread failer = failEveryWrite(producer);
@@ -225,7 +225,7 @@ class KafkaRedriveTransportTest {
     void failedRewindIsReportedAlongsideTheRestoreError() throws Exception {
         Consumer<byte[], byte[]> consumer = consumerWith(dlqRecord(KEYED, dlqValue()));
         org.mockito.Mockito.doThrow(new IllegalStateException("seek failed")).when(consumer).seek(any(TopicPartition.class), org.mockito.ArgumentMatchers.anyLong());
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         Thread failer = failEveryWrite(producer);
@@ -307,7 +307,7 @@ class KafkaRedriveTransportTest {
     void failedRestoreInAMultiPartitionBatchRewindsEveryPartition() throws Exception {
         TopicPartition other = new TopicPartition("orders.dlq", 1);
         Consumer<byte[], byte[]> consumer = consumerPolling(List.of(dlqRecordAt(0, 41), dlqRecordAt(1, 9)));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         Thread failer = failEveryWrite(producer);
@@ -397,7 +397,7 @@ class KafkaRedriveTransportTest {
     void failedWorkWriteWithASuccessfulRestoreRewindsTheRestButNotTheAcknowledgedRecord() throws Exception {
         TopicPartition other = new TopicPartition("orders.dlq", 1);
         Consumer<byte[], byte[]> consumer = consumerPolling(List.of(dlqRecordAt(0, 41), dlqRecordAt(1, 9)));
-        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, new ByteArraySerializer(), new ByteArraySerializer());
+        MockProducer<byte[], byte[]> producer = new MockProducer<>(false, null, new ByteArraySerializer(), new ByteArraySerializer());
         KafkaRedriveTransport transport = new KafkaRedriveTransport(consumer, producer);
 
         // The work-topic write fails, the restore to the DLQ succeeds.

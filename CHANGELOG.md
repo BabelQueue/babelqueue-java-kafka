@@ -9,6 +9,16 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+
+- **`kafka-clients` 3.9.2 -> 4.4.0.** The Kafka client is now the 4.x line. The public API of this
+  module is unchanged and the envelope is untouched (`schema_version` stays `1`); only the build
+  and the tests moved (the `MockProducer` test double lost its 3-argument constructor in 4.0).
+  The live-broker CI job now runs `apache/kafka:4.4.0`.
+- **Minimum Kafka broker is now 2.1.** `kafka-clients` 4.x speaks only the protocol versions
+  that Kafka 2.1 and later brokers support, so the client no longer connects to brokers older
+  than 2.1. Run against brokers 2.1 or newer (a 4.x broker is fine).
+
 ## [1.4.0] - 2026-11-03
 
 ### Added
