@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-03
+
 ### Changed
 
 - **`kafka-clients` 3.9.2 -> 4.4.0.** The Kafka client is now the 4.x line. The public API of this
