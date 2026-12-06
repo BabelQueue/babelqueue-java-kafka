@@ -9,6 +9,45 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-05
+
+### Changed
+
+- **A terminal drop with no DLQ topic is no longer silent (ADR-0044).** With no `<topic>.dlq` configured
+  (`RetryTopics.withoutDlq()`, or no `retryTopics` at all) the consumer committed and dropped an exhausted handler
+  failure, the `dead_letter` unknown-URN strategy, a poison body and a version-gated record without a trace. Each now
+  writes exactly one warning through `System.Logger` (logger `com.babelqueue.kafka.KafkaConsumer`, level `WARNING`):
+  `Terminal drop: reason=exhausted meta_id=... trace_id=... queue=orders attempts=3`, with `reason` `exhausted`,
+  `unknown_urn` or `dead_letter_disabled` (the `dead_letter` strategy, a poison or a version-gated record, which never
+  write while the DLQ is off). `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left
+  out when unknown, and the warning is written only after the offset commit succeeded. `delete` and a retry below the
+  cap do not warn. A failing log handler never reaches the settle path.
+- **An unmapped URN under `fail` no longer stalls the partition (ADR-0044).** The consumer threw without committing
+  and never gave up: on a real client it neither rewound nor ended, so a restart redelivered the record without end.
+  Deliveries are now counted per topic/partition/offset in the process (on top of the `bq-attempts` the record
+  carries): below `maxTries` (default 3) the partition is rewound to the record, `onError` receives the
+  `UnknownUrnException` and `poll()` throws it, as before, but **only after the rest of the batch was processed**: the
+  other partitions' records are handled and committed normally (throwing mid-batch would have skipped them for good,
+  since the client's fetch position has already moved past them); the rewound partition's later records are skipped and
+  redelivered. At `maxTries` the record goes to `<topic>.dlq` with `reason: "unknown_urn"` (`dead_letter.attempts` is the
+  counted value) or, with no DLQ topic, is committed and dropped (above), and the offset is committed. The counter resets
+  on restart, so a record with `bq-attempts` already at `maxTries - 1` is settled on its first delivery. `run(...)`
+  does not catch the exception; a caller that keeps consuming wraps `poll()` itself. If another exception leaves the
+  batch first (a misconfiguration), that one is raised and the unmapped URN is not carried into the next `poll()`.
+- **A failing handler without retry tiers is bounded in place instead of raising or dead-lettering at once
+  (ADR-0044, owner decision 2026-12-05).** With neither retry tiers nor a DLQ the consumer raised
+  `BabelQueueException` ("requires retry topics and/or a DLQ") and committed nothing; with a DLQ but no tiers it wrote the
+  first failure to `<topic>.dlq`. Both now retry in place: the partition is rewound and the record redelivered, counted per
+  offset in the process (plus the `bq-attempts` it carries), `poll()` does not raise, `onError` still receives every
+  failure. At `maxTries` the record goes to `<topic>.dlq` (`reason: "failed"`, `dead_letter.attempts` = counted) or, with no
+  DLQ topic, is committed and dropped with the `reason=exhausted` warning. With tiers nothing changes (the
+  `bq-attempts` republish is the counter). A delay or `release` without tiers still raises `BabelQueueException`.
+- **A version-gated record's drop log no longer decodes the body.** The `meta_id` / `trace_id` of the warning come from
+  the `bq-message-id` / `bq-trace-id` headers (empty when absent), so the §6.7 gate stays "never decoded".
+- **A handler's exception message cannot stop the DLQ write.** An unpaired surrogate in the message (or in a poison
+  cause) is replaced by U+FFFD before the record is built: `babelqueue-core` 1.17+ refuses to encode it with a
+  `BabelQueueException`, which the settle path reads as a misconfiguration and lets escape `poll()`.
+
 ## [1.5.0] - 2026-12-03
 
 ### Changed
