@@ -6,7 +6,7 @@
 
     <groupId>com.babelqueue</groupId>
     <artifactId>babelqueue-kafka</artifactId>
-    <version>1.5.0</version>
+    <version>1.6.0</version>
     <packaging>jar</packaging>
 
     <name>BabelQueue Apache Kafka</name>
@@ -50,7 +50,7 @@
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-        <babelqueue-core.version>1.15.0</babelqueue-core.version>
+        <babelqueue-core.version>1.17.0</babelqueue-core.version>
         <kafka.version>4.4.0</kafka.version>
         <junit.version>5.10.3</junit.version>
         <mockito.version>5.24.0</mockito.version>

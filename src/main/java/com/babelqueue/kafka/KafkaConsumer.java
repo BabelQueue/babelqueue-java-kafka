@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -69,9 +70,39 @@ import org.apache.kafka.common.header.Header;
  * body — after the broker confirmed the write. It is not called when the write fails, when a record is only
  * republished to a retry tier, or when no DLQ is configured; an observer failure never changes the settle outcome.
  *
+ * <p><b>Terminal drop (ADR-0044).</b> When no {@code <topic>.dlq} is configured, a record the consumer would have
+ * dead-lettered is committed and dropped, and every such drop writes exactly one warning through
+ * {@link System.Logger} (logger name {@code com.babelqueue.kafka.KafkaConsumer}, level {@code WARNING}):
+ * {@code Terminal drop: reason=<reason> meta_id=<meta.id> trace_id=<trace_id> queue=<topic> [attempts=<n>]}. The
+ * {@code reason} is {@code exhausted} (a failing handler reached max-tries), {@code unknown_urn} (an unmapped URN under
+ * {@code fail} reached max-tries) or {@code dead_letter_disabled} (the {@code dead_letter} strategy, a poison body or a
+ * version-gated record, none of which can be written while the DLQ is off). {@code meta_id} and {@code trace_id} are
+ * empty when the body is not an envelope; {@code attempts} is left out when unknown. The record is logged only after
+ * its offset commit succeeded. An explicit {@code delete} and a retry below the cap do not warn.
+ *
+ * <p>An unmapped URN under {@code fail} is bounded: each delivery is counted per topic/partition/offset in this
+ * process (on top of the {@code bq-attempts} the record carries); below max-tries the offset is not committed and the
+ * partition is rewound so the record is redelivered on the next poll, at max-tries it goes to {@code <topic>.dlq}
+ * ({@code reason: unknown_urn}) or is dropped as above, and the offset is committed, so the partition is never stuck
+ * on it. Below max-tries {@link #poll()} still raises {@link UnknownUrnException}, but only <b>after</b> the rest of the
+ * batch was processed (the rewound partition's remaining records are skipped, they are redelivered); every other
+ * partition's records are handled and committed normally, so none is lost. {@link #run(BooleanSupplier)} does not
+ * catch it: a caller that wants to keep consuming wraps {@code poll()} itself. The counter resets on restart.
+ *
+ * <p>Without retry tiers a failing handler is bounded the same way (ADR-0044): there is nothing to republish to, so the
+ * record is redelivered in place (rewound, counted per offset) until max-tries; then it goes to {@code <topic>.dlq}
+ * ({@code reason: failed}) or, with no DLQ, is committed and dropped ({@code reason: exhausted}). With tiers the
+ * {@code bq-attempts} republish is the counter, as before. A delay or a {@code release} without tiers still raises
+ * {@link BabelQueueException}.
+ *
  * <p>Not thread-safe — a Kafka consumer is single-threaded by design; run one per thread.
  */
 public final class KafkaConsumer {
+
+    private static final System.Logger LOG = System.getLogger(KafkaConsumer.class.getName());
+
+    /** The most unknown-URN offsets remembered at once; the oldest is forgotten first. */
+    private static final int MAX_TRACKED_DELIVERIES = 10_000;
 
     /**
      * Notified of a poison record, an unmapped URN, a throwing handler, or a record rejected by
@@ -91,6 +122,11 @@ public final class KafkaConsumer {
     private final ErrorHandler onError;
     private final Duration pollTimeout;
     private final DeadLetterObserver deadLetterObserver;
+    private final java.util.function.Consumer<String> warnSink;
+    /** In-place deliveries (unmapped URN under {@code fail}, a failing handler without tiers), keyed {@code topic:partition:offset}. */
+    private final Map<String, Integer> deliveries = new LinkedHashMap<>();
+    /** The first {@link UnknownUrnException} of the current batch, raised once the whole batch was processed. */
+    private UnknownUrnException deferredUnknownUrn;
 
     private KafkaConsumer(Builder builder) {
         this.consumer = builder.consumer;
@@ -102,6 +138,7 @@ public final class KafkaConsumer {
         this.onError = builder.onError;
         this.pollTimeout = builder.pollTimeout;
         this.deadLetterObserver = builder.deadLetterObserver;
+        this.warnSink = builder.warnSink != null ? builder.warnSink : message -> LOG.log(System.Logger.Level.WARNING, message);
     }
 
     public static Builder builder(Consumer<byte[], byte[]> consumer) {
@@ -116,12 +153,25 @@ public final class KafkaConsumer {
         // retry-tier republish, terminal failure): the rest of their batch is skipped (it is redelivered
         // after the seek) so no later commit can move past the rewound record.
         Set<TopicPartition> rewound = new HashSet<>();
-        for (ConsumerRecord<byte[], byte[]> record : records) {
-            count++;
-            TopicPartition tp = new TopicPartition(record.topic(), record.partition());
-            if (!rewound.contains(tp) && !handle(record)) {
-                rewound.add(tp);
+        deferredUnknownUrn = null;
+        try {
+            for (ConsumerRecord<byte[], byte[]> record : records) {
+                count++;
+                TopicPartition tp = new TopicPartition(record.topic(), record.partition());
+                if (!rewound.contains(tp) && !handle(record)) {
+                    rewound.add(tp);
+                }
             }
+            UnknownUrnException deferred = deferredUnknownUrn;
+            if (deferred != null) {
+                // Raised only now: throwing mid-batch would skip every other partition's unprocessed records, and the
+                // fetch position has already moved past them, so they would be lost.
+                throw deferred;
+            }
+        } finally {
+            // Never carried into the next poll: if another exception (a misconfiguration) left the batch first, that one
+            // wins; the unmapped URN was already reported to onError and its partition rewound, so it comes back anyway.
+            deferredUnknownUrn = null;
         }
         return count;
     }
@@ -145,8 +195,9 @@ public final class KafkaConsumer {
             // A rejected record must never be lost: commit only once the DLQ write is confirmed; otherwise
             // rewind so the record is redelivered (and rejected again) instead of being skipped. Settle
             // first, report afterwards, so a throwing onError cannot bypass the commit/seek protection.
+            Drop gateDrop;
             try {
-                deadLetterRawConfirmed(record);
+                gateDrop = deadLetterRawConfirmed(record);
             } catch (Exception dlqFailure) {
                 if (dlqFailure instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
@@ -159,6 +210,7 @@ public final class KafkaConsumer {
                 return false;
             }
             commit(record);
+            warnTerminalDrop(gateDrop);
             report(rejected, null, record);
             return true;
         }
@@ -212,12 +264,14 @@ public final class KafkaConsumer {
         try {
             handler.handle(envelope, record);
             commit(record);
+            if (!deliveries.isEmpty()) {
+                deliveries.remove(deliveryKey(record));
+            }
         } catch (Exception error) {
             // Settle first, report afterwards (also when settling throws): a throwing onError must never
             // bypass the retry republish / DLQ write / commit.
             try {
-                return settle(record, envelope, () -> retryOrDeadLetter(record, envelope, error),
-                    "republish a failed record to its retry tier / DLQ");
+                return settleHandlerFailure(record, envelope, error);
             } finally {
                 report(error, envelope, record);
             }
@@ -234,8 +288,9 @@ public final class KafkaConsumer {
      */
     private boolean settle(ConsumerRecord<byte[], byte[]> record, Envelope envelope, ConfirmedWrite write,
                            String action) {
+        Drop drop;
         try {
-            write.run();
+            drop = write.run();
         } catch (BabelQueueException misconfigured) {
             throw misconfigured;
         } catch (Exception failure) {
@@ -248,13 +303,21 @@ public final class KafkaConsumer {
             return false;
         }
         commit(record);
+        warnTerminalDrop(drop);
         return true;
     }
 
-    /** A broker-confirmed write that may fail with any checked or unchecked exception. */
+    /**
+     * A broker-confirmed write that may fail with any checked or unchecked exception. It returns {@code null}, or the
+     * {@link Drop} to log once the offset commit succeeded (the write was skipped because no DLQ topic is configured).
+     */
     @FunctionalInterface
     private interface ConfirmedWrite {
-        void run() throws Exception;
+        Drop run() throws Exception;
+    }
+
+    /** A terminal drop to log (ADR-0044): the record was committed and kept nowhere. {@code attempts < 0} = unknown. */
+    private record Drop(String reason, String metaId, String traceId, String queue, int attempts) {
     }
 
     // -- attempt reconciliation -------------------------------------------------------------
@@ -275,36 +338,105 @@ public final class KafkaConsumer {
                 return true;
             }
             case UnknownUrnStrategy.DEAD_LETTER -> {
-                return settle(record, envelope, () -> deadLetter(envelope, record, "unknown_urn", null),
+                return settle(record, envelope,
+                    () -> deadLetter(envelope, record, "unknown_urn", null, "dead_letter_disabled", envelope.attempts(),
+                        envelope.attempts()),
                     "dead-letter a record with an unmapped URN");
             }
             case UnknownUrnStrategy.RELEASE -> {
-                return settle(record, envelope, () -> republishRetry(record, envelope),
-                    "republish a record with an unmapped URN to its retry tier");
+                return settle(record, envelope, () -> {
+                    republishRetry(record, envelope);
+                    return null;
+                }, "republish a record with an unmapped URN to its retry tier");
             }
-            // FAIL (default): surface and do NOT commit — the record redelivers on the next poll.
+            // FAIL (default): surface and do NOT commit — the record redelivers on the next poll, but only max-tries
+            // times (ADR-0044): the deliveries are counted per offset in this process on top of the attempts the record
+            // carries. At the cap the record goes to the DLQ or is dropped with a warning, and the offset is committed,
+            // so the partition is never stuck on it.
             default -> {
-                report(new UnknownUrnException(urn), envelope, record);
-                throw new UnknownUrnException(urn);
+                return failUnknownUrn(record, envelope, urn);
             }
         }
     }
 
-    private void retryOrDeadLetter(ConsumerRecord<byte[], byte[]> record, Envelope envelope, Throwable error)
-        throws Exception {
-        boolean hasTiers = retryTopics != null && retryTopics.hasTiers();
-        boolean hasDlq = retryTopics != null && retryTopics.dlqTopic() != null;
-        if (!hasTiers && !hasDlq) {
-            // Nothing configured to honor the failure — raise rather than silently drop (§6.5).
-            throw new BabelQueueException(
-                "Kafka per-record retry requires retry topics and/or a DLQ; neither is configured.", error);
+    /** Returns {@code false} when the partition was rewound (below the cap, or an unconfirmed DLQ write). */
+    private boolean failUnknownUrn(ConsumerRecord<byte[], byte[]> record, Envelope envelope, String urn) {
+        UnknownUrnException error = new UnknownUrnException(urn);
+        String key = deliveryKey(record);
+        int seen = deliveries.getOrDefault(key, 0) + 1;
+        int counted = Math.max(envelope.attempts(), 0) + seen;
+        if (counted < maxTries) {
+            rememberDelivery(key, seen);
+            // Rewind so the uncommitted record really is redelivered on the next poll; settle first, report after.
+            // The exception is raised by poll() once the whole batch is processed (see there).
+            consumer.seek(new TopicPartition(record.topic(), record.partition()), record.offset());
+            report(error, envelope, record);
+            if (deferredUnknownUrn == null) {
+                deferredUnknownUrn = error;
+            }
+            return false;
         }
-        if (hasTiers && envelope.attempts() + 1 < maxTries) {
-            republishRetry(record, envelope);
-        } else {
-            // Terminal: dead-letter, or (DLQ disabled) degrade to commit-and-drop.
-            deadLetter(envelope, record, "failed", error);
+        boolean settled;
+        try {
+            settled = settle(record, envelope,
+                () -> deadLetter(envelope, record, "unknown_urn", error, "unknown_urn", counted, counted),
+                "dead-letter a record with an unmapped URN");
+        } finally {
+            report(error, envelope, record);
         }
+        if (settled) {
+            deliveries.remove(key);
+        }
+        return settled;
+    }
+
+    private static String deliveryKey(ConsumerRecord<byte[], byte[]> record) {
+        return record.topic() + ":" + record.partition() + ":" + record.offset();
+    }
+
+    private void rememberDelivery(String key, int seen) {
+        deliveries.remove(key); // re-insert so the map keeps the most recently seen entry last
+        deliveries.put(key, seen);
+        if (deliveries.size() > MAX_TRACKED_DELIVERIES) {
+            deliveries.remove(deliveries.keySet().iterator().next());
+        }
+    }
+
+    /**
+     * A failing handler (ADR-0044 decision 3). With retry tiers the republish carries the counter ({@code bq-attempts + 1}):
+     * below max-tries it goes to the next tier, at max-tries to the DLQ (or, with none, a logged drop). Without tiers
+     * there is nothing to republish to, so the record is redelivered in place: each delivery is counted per offset in
+     * this process (on top of the attempts it carries), below max-tries the partition is rewound and the record comes
+     * back on the next poll; at max-tries it is dead-lettered or, with no DLQ, committed and dropped with a warning.
+     * Returns {@code false} when the partition was rewound (the caller skips the rest of its batch).
+     */
+    private boolean settleHandlerFailure(ConsumerRecord<byte[], byte[]> record, Envelope envelope, Throwable error) {
+        if (retryTopics != null && retryTopics.hasTiers()) {
+            return settle(record, envelope, () -> {
+                if (envelope.attempts() + 1 < maxTries) {
+                    republishRetry(record, envelope);
+                    return null;
+                }
+                // Terminal: dead-letter, or (DLQ disabled) degrade to commit-and-drop with a warning (ADR-0044).
+                return deadLetter(envelope, record, "failed", error, "exhausted", envelope.attempts() + 1,
+                    envelope.attempts());
+            }, "republish a failed record to its retry tier / DLQ");
+        }
+        String key = deliveryKey(record);
+        int seen = deliveries.getOrDefault(key, 0) + 1;
+        int counted = Math.max(envelope.attempts(), 0) + seen;
+        if (counted < maxTries) {
+            rememberDelivery(key, seen);
+            consumer.seek(new TopicPartition(record.topic(), record.partition()), record.offset());
+            return false;
+        }
+        boolean settled = settle(record, envelope,
+            () -> deadLetter(envelope, record, "failed", error, "exhausted", counted, counted),
+            "dead-letter a failed record");
+        if (settled) {
+            deliveries.remove(key);
+        }
+        return settled;
     }
 
     /** Republish the envelope to the next retry tier with {@code bq-attempts + 1} (§6.4–§6.5). */
@@ -328,20 +460,27 @@ public final class KafkaConsumer {
         send(tier.topic(), record.key(), bumped, headers, System.currentTimeMillis());
     }
 
-    private void deadLetter(Envelope envelope, ConsumerRecord<byte[], byte[]> record, String reason, Throwable error)
-        throws Exception {
+    /**
+     * Dead-letter {@code envelope} (the {@code dead_letter.reason} is {@code reason}). With no DLQ topic nothing is
+     * written and the {@link Drop} (reason {@code dropReason}, counted {@code attempts}) is returned to be logged once the
+     * offset is committed; otherwise returns {@code null}.
+     */
+    private Drop deadLetter(Envelope envelope, ConsumerRecord<byte[], byte[]> record, String reason, Throwable error,
+                            String dropReason, int attempts, int recordedAttempts) throws Exception {
         String dlq = retryTopics == null ? null : retryTopics.dlqTopic();
         if (dlq == null) {
-            return; // dead-lettering disabled → degrade to commit-and-drop
+            // dead-lettering disabled → degrade to commit-and-drop, a terminal drop that is never silent (ADR-0044)
+            return drop(dropReason, envelope, record, attempts);
         }
         Envelope annotated = DeadLetters.annotate(
-            envelope, reason, originalTopic(record), envelope.attempts(),
-            error == null ? null : error.getMessage(),
+            envelope, reason, originalTopic(record), recordedAttempts,
+            error == null ? null : safeText(error.getMessage()),
             error == null ? null : error.getClass().getName());
         List<Header> headers = KafkaHeaders.of(annotated);
         headers.add(KafkaHeaders.header(KafkaHeaders.ORIGINAL_TOPIC, originalTopic(record)));
         send(dlq, record.key(), annotated, headers, System.currentTimeMillis());
         notifyDeadLetter(record, envelope, dlq, reason);
+        return null;
     }
 
     /**
@@ -349,15 +488,19 @@ public final class KafkaConsumer {
      * to acknowledge the write, so the caller can refuse to commit when it failed. No DLQ configured → nothing to
      * confirm (commit-and-drop, as for every DLQ path).
      */
-    private void deadLetterRawConfirmed(ConsumerRecord<byte[], byte[]> record) throws Exception {
+    private Drop deadLetterRawConfirmed(ConsumerRecord<byte[], byte[]> record) throws Exception {
         String dlq = retryTopics == null ? null : retryTopics.dlqTopic();
         if (dlq == null) {
-            return;
+            // a version-gated record with dead-lettering off: committed and dropped, logged (ADR-0044)
+            // §6.7: the body is never decoded, not even for the log; the ids come from the contract headers.
+            return new Drop("dead_letter_disabled", headerOrEmpty(record, KafkaHeaders.MESSAGE_ID),
+                headerOrEmpty(record, KafkaHeaders.TRACE_ID), originalTopic(record), -1);
         }
         requireProducer();
         producer.send(new ProducerRecord<>(dlq, null, System.currentTimeMillis(), record.key(),
             record.value(), record.headers())).get();
         notifyDeadLetter(record, null, dlq, "");
+        return null;
     }
 
     /**
@@ -368,17 +511,19 @@ public final class KafkaConsumer {
      * write is awaited, so the caller never commits past a failed write. No DLQ configured → commit-and-drop, as for
      * every DLQ path.
      */
-    private void deadLetterPoison(ConsumerRecord<byte[], byte[]> record, Throwable cause)
+    private Drop deadLetterPoison(ConsumerRecord<byte[], byte[]> record, Throwable cause)
         throws Exception {
         String dlq = retryTopics == null ? null : retryTopics.dlqTopic();
         if (dlq == null) {
-            return;
+            // dead-lettering disabled → commit-and-drop, logged (ADR-0044)
+            return drop("dead_letter_disabled", null, record,
+                Math.max(KafkaHeaders.integer(record.headers(), KafkaHeaders.ATTEMPTS, 0), 0));
         }
         requireProducer();
         byte[] body = record.value() == null ? new byte[0] : record.value();
         String json = PoisonRecord.build(body, originalTopic(record),
             Math.max(KafkaHeaders.integer(record.headers(), KafkaHeaders.ATTEMPTS, 0), 0),
-            cause.getMessage(), cause.getClass().getName());
+            safeText(cause.getMessage()), cause.getClass().getName());
         List<Header> headers;
         try {
             headers = KafkaHeaders.of(EnvelopeCodec.decode(json, warning -> { }));
@@ -391,6 +536,7 @@ public final class KafkaConsumer {
         producer.send(new ProducerRecord<>(dlq, null, System.currentTimeMillis(), record.key(),
             json.getBytes(StandardCharsets.UTF_8), headers)).get();
         notifyDeadLetter(record, null, dlq, "poison");
+        return null;
     }
 
     /**
@@ -418,6 +564,95 @@ public final class KafkaConsumer {
         String queue = envelope != null && envelope.meta() != null
             && !EnvelopeCodec.isBlankAscii(envelope.meta().queue()) ? envelope.meta().queue() : originalTopic(record);
         DeadLetterObserver.notifySafely(deadLetterObserver, new DeadLetterEvent(queue, dlq, reason));
+    }
+
+    /**
+     * {@code text} with every unpaired surrogate replaced by U+FFFD. A handler's exception message goes into the DLQ record
+     * and has no say in whether it can be written: the core encoder (1.17+) refuses an unpaired surrogate with a
+     * {@link BabelQueueException}, which would escape the settle path (it reads as a misconfiguration there) and leave the
+     * record unwritten; older cores wrote {@code ?}. A well-formed message is returned unchanged.
+     */
+    static String safeText(String text) {
+        if (text == null) {
+            return null;
+        }
+        StringBuilder out = null;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean paired = Character.isHighSurrogate(c) && i + 1 < text.length()
+                && Character.isLowSurrogate(text.charAt(i + 1));
+            if (paired) {
+                if (out != null) {
+                    out.append(c).append(text.charAt(i + 1));
+                }
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                if (out == null) {
+                    out = new StringBuilder(text.length()).append(text, 0, i);
+                }
+                out.append('\uFFFD');
+            } else if (out != null) {
+                out.append(c);
+            }
+        }
+        return out == null ? text : out.toString();
+    }
+
+    /**
+     * Builds the {@link Drop} for {@code record}. The ids come from {@code envelope} when it was decoded, otherwise from
+     * the body when it is a JSON object carrying them as strings, otherwise they are empty.
+     */
+    private static Drop drop(String reason, Envelope envelope, ConsumerRecord<byte[], byte[]> record, int attempts) {
+        String metaId = "";
+        String traceId = "";
+        if (envelope != null) {
+            metaId = envelope.meta() != null && envelope.meta().id() != null ? envelope.meta().id() : "";
+            traceId = envelope.traceId() != null ? envelope.traceId() : "";
+        } else {
+            String[] ids = bodyIdentifiers(record.value());
+            metaId = ids[0];
+            traceId = ids[1];
+        }
+        return new Drop(reason, metaId, traceId, originalTopic(record), attempts);
+    }
+
+    private static String headerOrEmpty(ConsumerRecord<byte[], byte[]> record, String name) {
+        String value = KafkaHeaders.string(record.headers(), name);
+        return value == null ? "" : value;
+    }
+
+    /** {@code [meta.id, trace_id]} of a JSON-object body when they are strings, else empty strings. Never throws. */
+    private static String[] bodyIdentifiers(byte[] value) {
+        String[] none = {"", ""};
+        if (value == null || value.length == 0) {
+            return none;
+        }
+        try {
+            Envelope parsed = EnvelopeCodec.decode(new String(value, StandardCharsets.UTF_8), warning -> { });
+            return new String[] {
+                parsed.meta() != null && parsed.meta().id() != null ? parsed.meta().id() : "",
+                parsed.traceId() != null ? parsed.traceId() : ""};
+        } catch (RuntimeException | StackOverflowError notAnEnvelope) {
+            return none;
+        }
+    }
+
+    /**
+     * The terminal-drop warning (ADR-0044 decision 2): exactly one record, as {@code key=value} pairs. A failing sink
+     * must never reach the settle path, so it is swallowed (the offset is already committed).
+     */
+    private void warnTerminalDrop(Drop drop) {
+        if (drop == null) {
+            return;
+        }
+        String message = "Terminal drop: reason=" + drop.reason() + " meta_id=" + drop.metaId()
+            + " trace_id=" + drop.traceId() + " queue=" + drop.queue()
+            + (drop.attempts() >= 0 ? " attempts=" + drop.attempts() : "");
+        try {
+            warnSink.accept(message);
+        } catch (RuntimeException ignored) { // NOPMD - a failing log sink must never reach the settle path
+            // the record is already committed; nothing to undo
+        }
     }
 
     private void commit(ConsumerRecord<byte[], byte[]> record) {
@@ -492,6 +727,7 @@ public final class KafkaConsumer {
         private ErrorHandler onError;
         private Duration pollTimeout = Duration.ofMillis(1000);
         private DeadLetterObserver deadLetterObserver;
+        private java.util.function.Consumer<String> warnSink;
 
         private Builder(Consumer<byte[], byte[]> consumer) {
             this.consumer = Objects.requireNonNull(consumer, "consumer");
@@ -548,6 +784,12 @@ public final class KafkaConsumer {
          */
         public Builder deadLetterObserver(DeadLetterObserver deadLetterObserver) {
             this.deadLetterObserver = deadLetterObserver;
+            return this;
+        }
+
+        /** Test seam: where the terminal-drop warning goes (default {@link System.Logger} at {@code WARNING}). */
+        Builder warnSink(java.util.function.Consumer<String> sink) {
+            this.warnSink = sink;
             return this;
         }
 

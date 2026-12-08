@@ -52,12 +52,16 @@ class KafkaIntegrationTest {
     }
 
     private static void createTopics(String... topics) throws Exception {
+        createTopics(1, topics);
+    }
+
+    private static void createTopics(int partitions, String... topics) throws Exception {
         Properties props = new Properties();
         props.put("bootstrap.servers", brokers());
         try (AdminClient admin = AdminClient.create(props)) {
             List<NewTopic> newTopics = new ArrayList<>();
             for (String topic : topics) {
-                newTopics.add(new NewTopic(topic, 1, (short) 1));
+                newTopics.add(new NewTopic(topic, partitions, (short) 1));
             }
             admin.createTopics(newTopics).all().get();
         }
@@ -196,6 +200,137 @@ class KafkaIntegrationTest {
             assertEquals(1, moved.redriven());
         }
         assertSameKey("redrive", key, readRecords(sandbox, 1).get(0).key());
+    }
+
+    /**
+     * ADR-0044: an unmapped URN under {@code fail} with no DLQ is redelivered (the partition is rewound on each failed
+     * delivery) until max-tries, then committed and dropped with one warning, so the record behind it is still consumed.
+     */
+    @Test
+    void unknownUrnUnderFailIsBoundedAndTheNextRecordIsStillConsumed() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String work = "bq-it-unknown-" + suffix;
+        createTopics(work);
+        Envelope unknown = EnvelopeCodec.make("urn:babel:unmapped:thing", Map.of("n", 1), work, "trace-it-unknown");
+        Envelope known = EnvelopeCodec.make(URN, Map.of("n", 2), work, "trace-it-known");
+        List<String> warnings = new ArrayList<>();
+        AtomicInteger handled = new AtomicInteger();
+        AtomicInteger unknownDeliveries = new AtomicInteger();
+        try (KafkaProducer<byte[], byte[]> producer = producer();
+             KafkaConsumer<byte[], byte[]> rawConsumer = consumer("bq-it-group-" + suffix, work)) {
+            com.babelqueue.kafka.KafkaConsumer worker = com.babelqueue.kafka.KafkaConsumer.builder(rawConsumer)
+                .maxTries(3)
+                .pollTimeout(Duration.ofMillis(500))
+                .warnSink(warnings::add)
+                .onError((error, envelope, record) -> unknownDeliveries.incrementAndGet())
+                .handler(URN, (envelope, record) -> handled.incrementAndGet())
+                .build();
+            for (Envelope seed : List.of(unknown, known)) {
+                producer.send(new ProducerRecord<>(work, null, seed.meta().createdAt(), null,
+                    EnvelopeCodec.encode(seed).getBytes(StandardCharsets.UTF_8), KafkaHeaders.of(seed))).get();
+            }
+
+            long stop = System.nanoTime() + DEADLINE.toNanos();
+            while (handled.get() < 1 && System.nanoTime() < stop) {
+                try {
+                    worker.poll();
+                } catch (com.babelqueue.UnknownUrnException expectedBelowTheCap) {
+                    // delivery 1 and 2 raise; the partition is rewound so the record comes back
+                }
+            }
+        }
+        assertEquals(1, handled.get(), "the record behind the unmapped URN must be consumed (partition not stuck)");
+        assertEquals(3, unknownDeliveries.get(), "the unmapped URN is delivered exactly max-tries times");
+        assertEquals(1, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("reason=unknown_urn") && warnings.get(0).contains("queue=" + work)
+            && warnings.get(0).contains("meta_id=" + unknown.meta().id()), warnings.get(0));
+    }
+
+    /**
+     * Regression: an unmapped URN below max-tries used to raise from the middle of the batch, so the records of the other
+     * partitions that the same poll returned were never handled and (the fetch position having moved on) never came back.
+     */
+    @Test
+    void unknownUrnBelowTheCapDoesNotLoseTheRecordsOfOtherPartitions() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String work = "bq-it-batch-" + suffix;
+        createTopics(3, work);
+        Envelope unknown = EnvelopeCodec.make("urn:babel:unmapped:thing", Map.of("n", 1), work, "trace-it-batch");
+        List<String> warnings = new ArrayList<>();
+        AtomicInteger handled = new AtomicInteger();
+        try (KafkaProducer<byte[], byte[]> producer = producer();
+             KafkaConsumer<byte[], byte[]> rawConsumer = consumer("bq-it-group-" + suffix, work)) {
+            // Everything is on the topic before the first poll, so one poll can return all three partitions.
+            for (int partition : new int[] {0, 1, 2}) {
+                for (int n = 0; n < 3; n++) {
+                    Envelope seed = partition == 1 && n == 0 ? unknown
+                        : EnvelopeCodec.make(URN, Map.of("n", n), work, "trace-it-p" + partition);
+                    producer.send(new ProducerRecord<>(work, partition, seed.meta().createdAt(), null,
+                        EnvelopeCodec.encode(seed).getBytes(StandardCharsets.UTF_8), KafkaHeaders.of(seed))).get();
+                }
+            }
+            com.babelqueue.kafka.KafkaConsumer worker = com.babelqueue.kafka.KafkaConsumer.builder(rawConsumer)
+                .maxTries(3)
+                .pollTimeout(Duration.ofMillis(500))
+                .warnSink(warnings::add)
+                .handler(URN, (envelope, record) -> handled.incrementAndGet())
+                .build();
+
+            long stop = System.nanoTime() + DEADLINE.toNanos();
+            while ((handled.get() < 8 || warnings.isEmpty()) && System.nanoTime() < stop) {
+                try {
+                    worker.poll();
+                } catch (com.babelqueue.UnknownUrnException expectedBelowTheCap) {
+                    // raised after the batch; the rewound partition comes back on the next poll
+                }
+            }
+        }
+        // 3 + 3 records on partitions 0 and 2, plus the 2 behind the unmapped URN on partition 1.
+        assertEquals(8, handled.get(), "no record of any partition may be lost");
+        assertEquals(1, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("reason=unknown_urn"), warnings.get(0));
+    }
+
+    /** ADR-0044: a failing handler with no retry tiers and no DLQ is retried in place, then dropped with one warning. */
+    @Test
+    void failingHandlerWithoutTiersIsBoundedAndTheNextRecordIsStillConsumed() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String work = "bq-it-notiers-" + suffix;
+        createTopics(work);
+        Envelope failing = EnvelopeCodec.make(URN, Map.of("n", 1), work, "trace-it-fail");
+        Envelope healthy = EnvelopeCodec.make(URN, Map.of("n", 2), work, "trace-it-ok");
+        List<String> warnings = new ArrayList<>();
+        AtomicInteger failures = new AtomicInteger();
+        AtomicInteger succeeded = new AtomicInteger();
+        try (KafkaProducer<byte[], byte[]> producer = producer();
+             KafkaConsumer<byte[], byte[]> rawConsumer = consumer("bq-it-group-" + suffix, work)) {
+            com.babelqueue.kafka.KafkaConsumer worker = com.babelqueue.kafka.KafkaConsumer.builder(rawConsumer)
+                .maxTries(3)
+                .pollTimeout(Duration.ofMillis(500))
+                .warnSink(warnings::add)
+                .handler(URN, (envelope, record) -> {
+                    if ("trace-it-fail".equals(envelope.traceId())) {
+                        failures.incrementAndGet();
+                        throw new IllegalStateException("boom");
+                    }
+                    succeeded.incrementAndGet();
+                })
+                .build();
+            for (Envelope seed : List.of(failing, healthy)) {
+                producer.send(new ProducerRecord<>(work, null, seed.meta().createdAt(), null,
+                    EnvelopeCodec.encode(seed).getBytes(StandardCharsets.UTF_8), KafkaHeaders.of(seed))).get();
+            }
+
+            long stop = System.nanoTime() + DEADLINE.toNanos();
+            while (succeeded.get() < 1 && System.nanoTime() < stop) {
+                worker.poll();
+            }
+        }
+        assertEquals(1, succeeded.get(), "the record behind the failing one must be consumed (partition not stuck)");
+        assertEquals(3, failures.get(), "the failing record is delivered exactly max-tries times");
+        assertEquals(1, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("reason=exhausted") && warnings.get(0).contains("attempts=3")
+            && warnings.get(0).contains("meta_id=" + failing.meta().id()), warnings.get(0));
     }
 
     @Test

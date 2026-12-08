@@ -244,12 +244,16 @@ class KafkaConsumerTest {
     }
 
     @Test
-    void retryWithoutTopicsOrDlqRaises() {
+    void retryWithoutTopicsOrDlqIsBoundedInPlaceInsteadOfRaising() {
         ConsumerRecord<byte[], byte[]> rec = recordFor(envelope(0), 1);
-        KafkaConsumer consumer = KafkaConsumer.builder(consumerWith(rec))
+        Consumer<byte[], byte[]> consumer = consumerWith(rec);
+        KafkaConsumer worker = KafkaConsumer.builder(consumer)
             .handler(URN, (env, r) -> { throw new IllegalStateException("boom"); })
             .build();
-        assertThrows(BabelQueueException.class, consumer::poll);
+
+        worker.poll(); // delivery 1: no tiers, nothing to republish to -> rewound, not raised, not committed
+        verify(consumer).seek(TP, 1L);
+        verify(consumer, never()).commitSync(any(Map.class));
     }
 
     @Test
