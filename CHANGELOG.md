@@ -9,6 +9,11 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+
+- Vendored conformance suite bumped 1.6.0 to 1.13.0 (CI pin included); the runner is unchanged and passes against it.
+  Test-only change, no release needed.
+
 ## [1.6.0] - 2026-12-05
 
 Requires `babelqueue-core` 1.17.0 (was 1.15.0), so a body with a lone surrogate escape is poison (ADR-0045).
