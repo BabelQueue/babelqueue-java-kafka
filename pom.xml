@@ -6,15 +6,11 @@
 
     <groupId>com.babelqueue</groupId>
     <artifactId>babelqueue-kafka</artifactId>
-    <version>1.6.0</version>
+    <version>1.6.1</version>
     <packaging>jar</packaging>
 
     <name>BabelQueue Apache Kafka</name>
-    <description>
-        Apache Kafka transport for BabelQueue — a canonical-envelope publisher and a
-        URN-routed, process-then-commit consumer (SDK-owned retry topics + DLQ) over the
-        official kafka-clients, on the framework-agnostic core.
-    </description>
+    <description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Kafka transport for Java.</description>
     <url>https://babelqueue.com</url>
     <inceptionYear>2026</inceptionYear>
 

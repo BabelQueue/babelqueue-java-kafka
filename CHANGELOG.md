@@ -9,10 +9,16 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
 ### Changed
 
+- Metadata only: the package description and the README introduction use the canonical BabelQueue
+  wording, and the README install snippet points at 1.6.1.
 - Vendored conformance suite bumped 1.6.0 to 1.13.0 (CI pin included); the runner is unchanged and passes against it.
-  Test-only change, no release needed.
+  Test-only change.
 
 ## [1.6.0] - 2026-12-05
 
