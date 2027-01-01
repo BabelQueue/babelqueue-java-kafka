@@ -1,5 +1,7 @@
 # BabelQueue — Apache Kafka (Java)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 `com.babelqueue:babelqueue-kafka` — an Apache Kafka transport for
 [BabelQueue](https://babelqueue.com), built on the official `kafka-clients` and the
 framework-agnostic [`babelqueue-core`](https://github.com/BabelQueue/babelqueue-java).
@@ -30,7 +32,7 @@ counter — this transport absorbs all four in the binding layer (the envelope s
 <dependency>
   <groupId>com.babelqueue</groupId>
   <artifactId>babelqueue-kafka</artifactId>
-  <version>1.5.0</version>
+  <version>1.6.1</version>
 </dependency>
 ```
 
